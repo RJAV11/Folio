@@ -96,11 +96,3 @@ server.js    zero-dependency static server
 tests/       sync and Drive tests (npm install && npm test)
 ```
 
-## Tests
-
-The tests simulate two browsers sharing one fake Drive and check sign-in, upload, lazy download, edits, conflicts, deletes, reconnecting and sign-out. They never touch real Google.
-
-```bash
-npm install
-npm test
-```
