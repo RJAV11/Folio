@@ -1,9 +1,10 @@
-/* Folio — a private document library that lives in your browser. */
+/* Folio — a document library that syncs through your own Google Drive (or stays in this browser). */
 (function () {
   'use strict';
 
-  const DB_NAME = 'folio';
+  const GUEST_DB = 'folio';
   const DB_VERSION = 1;
+  let dbName = GUEST_DB;
   const SETTINGS_KEY = 'folio:settings';
   const RECENT_DAYS = 14;
 
@@ -308,14 +309,15 @@
   /* ------------------------------------------------------------
      IndexedDB
      ------------------------------------------------------------ */
-  let dbPromise = null;
+  const dbCache = {};
 
-  function openDB() {
-    if (dbPromise) return dbPromise;
-    dbPromise = new Promise((resolve, reject) => {
+  function openDB(name) {
+    name = name || dbName;
+    if (dbCache[name]) return dbCache[name];
+    const p = new Promise((resolve, reject) => {
       if (!('indexedDB' in window)) { reject(new Error('IndexedDB is unavailable')); return; }
       let req;
-      try { req = indexedDB.open(DB_NAME, DB_VERSION); } catch (e) { reject(e); return; }
+      try { req = indexedDB.open(name, DB_VERSION); } catch (e) { reject(e); return; }
       req.onupgradeneeded = () => {
         const db = req.result;
         if (!db.objectStoreNames.contains('docs')) db.createObjectStore('docs', { keyPath: 'id' });
@@ -326,11 +328,27 @@
       req.onerror = () => reject(req.error || new Error('Could not open storage'));
       req.onblocked = () => reject(new Error('Storage is blocked by another tab'));
     });
-    return dbPromise;
+    p.catch(() => { if (dbCache[name] === p) delete dbCache[name]; });
+    dbCache[name] = p;
+    return p;
   }
 
-  function dbReq(storeName, mode, fn) {
-    return openDB().then((db) => new Promise((resolve, reject) => {
+  async function deleteDb(name) {
+    const open = dbCache[name];
+    delete dbCache[name];
+    if (open) {
+      try { (await open).close(); } catch (e) { /* ignore */ }
+    }
+    await new Promise((resolve) => {
+      let req;
+      try { req = indexedDB.deleteDatabase(name); } catch (e) { resolve(); return; }
+      req.onsuccess = req.onerror = () => resolve();
+      req.onblocked = () => setTimeout(resolve, 1500);
+    });
+  }
+
+  function dbReqOn(name, storeName, mode, fn) {
+    return openDB(name).then((db) => new Promise((resolve, reject) => {
       let tx;
       try { tx = db.transaction(storeName, mode); } catch (e) { reject(e); return; }
       let req;
@@ -340,6 +358,8 @@
       tx.onabort = () => reject(tx.error || new Error('Storage transaction aborted'));
     }));
   }
+
+  const dbReq = (storeName, mode, fn) => dbReqOn(dbName, storeName, mode, fn);
 
   const dbGetAll = (store) => dbReq(store, 'readonly', (s) => s.getAll());
   const dbGet = (store, key) => dbReq(store, 'readonly', (s) => s.get(key));
@@ -364,14 +384,17 @@
       applyTheme();
     }
 
+    // Returning signed-in visitors open their own cached library straight away.
+    const saved = loadAccount();
+    if (saved) {
+      sync.account = saved;
+      sync.meta = loadMeta(saved.sub);
+      dbName = accountDb(saved.sub);
+    }
+
     try {
       await openDB();
-      const [docs, collections] = await Promise.all([dbGetAll('docs'), dbGetAll('collections')]);
-      state.docs = docs || [];
-      state.collections = collections || [];
-      if (state.view.indexOf('collection:') === 0 && !state.collections.some((c) => c.id === state.view.slice(11))) {
-        state.view = 'all';
-      }
+      await loadLibrary();
     } catch (err) {
       console.error(err);
       showFatal(err);
@@ -380,6 +403,14 @@
 
     render();
     updateStorage();
+    startSyncTimers();
+
+    if (sync.account) {
+      if (Drive() && Drive().hasToken()) runSync();
+      else setStatus('paused');
+    } else {
+      renderAccount();
+    }
   }
 
   function cacheEls() {
@@ -391,7 +422,9 @@
       'readerClose', 'readerFrame', 'readerAlt', 'menu', 'nameDialog', 'nameForm', 'nameTitle', 'nameHelp',
       'nameInput', 'nameConfirm', 'nameCancel', 'colorRow', 'swatchRow', 'confirmDialog',
       'confirmTitle', 'confirmBody', 'confirmOk', 'confirmCancel', 'moveDialog', 'moveList',
-      'moveCancel', 'toasts'
+      'moveCancel', 'toasts', 'syncChip', 'syncChipIcon', 'syncChipLabel', 'accountOut', 'accountIn',
+      'signInBtn', 'signOutBtn', 'accountAvatar', 'accountName', 'accountEmail', 'syncDot', 'syncText',
+      'syncAction', 'storageLabel', 'storageNote'
     ];
     ids.forEach((id) => { els[id] = document.getElementById(id); });
   }
@@ -538,7 +571,9 @@
     if (state.docs.length === 0) {
       return '<div class="empty-art" aria-hidden="true"><span></span><span></span><span></span></div>' +
         '<h2>A quiet home for every document.</h2>' +
-        '<p>Papers, photos, notes, decks, contracts — keep them together. They stay in this browser, on this device — no account, no upload.</p>' +
+        '<p>' + (sync.account
+          ? 'Papers, photos, notes, decks, contracts — keep them together. Everything you add is saved to your Google Drive and waits for you on every device.'
+          : 'Papers, photos, notes, decks, contracts — keep them together. Without an account they stay in this browser. Sign in with Google to keep them in your own Drive and open them anywhere.') + '</p>' +
         '<div class="dropcard" data-act="choose" role="button" tabindex="0">' +
           icon('upload') +
           '<p><strong>Drop files here</strong> or <span class="link">choose files</span></p>' +
@@ -786,16 +821,12 @@
     const doc = state.docs.find((d) => d.id === id);
     if (!doc) return;
 
-    let file;
-    try { file = await dbGet('files', id); } catch (e) { file = null; }
-    if (!file || !file.blob) {
-      toast('That file is missing from storage. Try adding it again.', 'warn', 5000);
-      return;
-    }
+    const blob = await getFileBlob(doc);
+    if (!blob) return;
 
     if (state.readerUrl) URL.revokeObjectURL(state.readerUrl);
     resetReaderBody();
-    state.readerUrl = URL.createObjectURL(file.blob);
+    state.readerUrl = URL.createObjectURL(blob);
     state.readerDocId = id;
 
     const kind = kindOf(doc);
@@ -815,7 +846,7 @@
     } else if (isTextPreviewable(doc)) {
       els.readerFrame.hidden = true;
       try {
-        await readerText(doc, file.blob);
+        await readerText(doc, blob);
       } catch (err) {
         console.warn('Could not read ' + doc.name, err);
         readerUnsupported(doc, 'This file could not be read as text. Download it to open it in its native app.');
@@ -860,8 +891,10 @@
     const doc = state.docs.find((d) => d.id === id);
     if (!doc) return;
     doc.favorite = !doc.favorite;
+    touchField(doc, 'favorite');
     try {
       await dbPut('docs', doc);
+      queueSync();
     } catch (e) {
       toast('Could not save that change.', 'warn');
     }
@@ -889,12 +922,14 @@
     });
     if (!name || name === doc.title) return;
     doc.title = name;
+    touchField(doc, 'title');
     try {
       await dbPut('docs', doc);
     } catch (e) {
       toast('Could not rename that document.', 'warn');
       return;
     }
+    queueSync();
     render();
     if (state.readerDocId === id) els.readerTitle.textContent = doc.title;
     toast('Document renamed');
@@ -906,12 +941,14 @@
     const choice = await chooseCollection(doc.collectionId || null);
     if (choice === undefined) return;
     doc.collectionId = choice;
+    touchField(doc, 'collectionId');
     try {
       await dbPut('docs', doc);
     } catch (e) {
       toast('Could not move that document.', 'warn');
       return;
     }
+    queueSync();
     render();
     const coll = choice ? state.collections.find((c) => c.id === choice) : null;
     toast(coll ? 'Moved to ' + coll.name : 'Removed from collection');
@@ -922,7 +959,9 @@
     if (!doc) return;
     const ok = await askConfirm({
       title: 'Delete this document?',
-      body: '“' + doc.title + '” will be removed from this browser for good. This cannot be undone.',
+      body: sync.account
+        ? '“' + doc.title + '” will be removed from your library on every device. A copy stays in your Google Drive bin for a while.'
+        : '“' + doc.title + '” will be removed from this browser for good. This cannot be undone.',
       confirmText: 'Delete'
     });
     if (!ok) return;
@@ -934,6 +973,8 @@
     }
     if (state.readerDocId === id) closeReader();
     state.docs = state.docs.filter((d) => d.id !== id);
+    recordTombstone('d', doc);
+    queueSync();
     render();
     updateStorage();
     toast('Document deleted');
@@ -942,13 +983,9 @@
   async function downloadDoc(id) {
     const doc = state.docs.find((d) => d.id === id);
     if (!doc) return;
-    let file;
-    try { file = await dbGet('files', id); } catch (e) { file = null; }
-    if (!file || !file.blob) {
-      toast('That file is missing from storage.', 'warn');
-      return;
-    }
-    const url = URL.createObjectURL(file.blob);
+    const blob = await getFileBlob(doc);
+    if (!blob) return;
+    const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
     a.download = doc.name || doc.title;
@@ -1130,7 +1167,7 @@
       colors: true
     });
     if (!name) return;
-    const coll = { id: uid(), name: name, color: state.color, createdAt: Date.now() };
+    const coll = { id: uid(), name: name, color: state.color, createdAt: Date.now(), updatedAt: Date.now(), ft: {} };
     state.collections.push(coll);
     try {
       await dbPut('collections', coll);
@@ -1139,6 +1176,7 @@
       toast('Could not create that collection.', 'warn');
       return;
     }
+    queueSync();
     render();
     toast('Collection created');
   }
@@ -1153,12 +1191,14 @@
     });
     if (!name || name === coll.name) return;
     coll.name = name;
+    touchField(coll, 'name');
     try {
       await dbPut('collections', coll);
     } catch (e) {
       toast('Could not rename that collection.', 'warn');
       return;
     }
+    queueSync();
     render();
     toast('Collection renamed');
   }
@@ -1182,10 +1222,13 @@
       return;
     }
     state.collections = state.collections.filter((c) => c.id !== id);
+    recordTombstone('c', coll);
     for (const doc of state.docs.filter((d) => d.collectionId === id)) {
       doc.collectionId = null;
+      touchField(doc, 'collectionId');
       try { await dbPut('docs', doc); } catch (e) { /* best effort */ }
     }
+    queueSync();
     if (state.view === 'collection:' + id) state.view = 'all';
     render();
     toast('Collection deleted');
@@ -1387,8 +1430,11 @@
       if (info.thumb) doc.thumb = info.thumb;
       if (info.snippet) doc.snippet = info.snippet;
       if (info.numPages || info.thumb || info.snippet) {
+        if (info.thumb) doc.coverDirty = true;
+        touch(doc);
         try { await dbPut('docs', doc); } catch (e) { /* keep the document without a preview */ }
         render();
+        queueSync(2000);
       }
     }).catch((err) => {
       console.warn('Could not build a preview for ' + file.name, err);
@@ -1452,6 +1498,10 @@
           ext: ext,
           kind: kindFromFile(file, ext),
           addedAt: Date.now(),
+          updatedAt: Date.now(),
+          driveId: null,
+          coverId: null,
+          coverDirty: false,
           lastOpenedAt: 0,
           collectionId: targetCollection,
           favorite: false,
@@ -1474,6 +1524,7 @@
         added++;
         render();
         queuePreview(file, doc);
+        queueSync(2500);
       }
     } finally {
       state.busy = false;
@@ -1507,8 +1558,35 @@
     } catch (e) { /* ignore */ }
   }
 
-  async function updateStorage() {
+  async function updateStorage(refreshDrive) {
+    const signedIn = !!sync.account;
+    els.storageLabel.textContent = signedIn ? 'Google Drive' : 'Browser storage';
+    els.storageNote.textContent = signedIn ? 'Files are kept in your own Drive' : 'Files stay on this device';
     const localTotal = state.docs.reduce((sum, d) => sum + (d.size || 0), 0);
+
+    if (signedIn) {
+      const api = Drive();
+      const stale = !sync.driveUsage || Date.now() - sync.driveUsage.at > 300000;
+      if (api && api.hasToken() && (refreshDrive || stale)) {
+        try {
+          const a = await api.about();
+          sync.driveUsage = { usage: a.usage, limit: a.limit, at: Date.now() };
+        } catch (e) { /* keep the last known value */ }
+      }
+      const u = sync.driveUsage;
+      if (u) {
+        els.storageText.textContent = u.limit ? formatBytes(u.usage) + ' of ' + formatBytes(u.limit) : formatBytes(u.usage) + ' used';
+        const pct = u.limit ? Math.min(100, Math.max(1.5, (u.usage / u.limit) * 100)) : 0;
+        els.storageBar.style.width = pct + '%';
+        els.storageBar.parentElement.title = 'Total Google account storage, shared with Gmail and Photos';
+      } else {
+        els.storageText.textContent = formatBytes(localTotal) + ' in Folio';
+        els.storageBar.style.width = '0%';
+        els.storageBar.parentElement.title = '';
+      }
+      return;
+    }
+
     if (!(navigator.storage && navigator.storage.estimate)) {
       els.storageText.textContent = formatBytes(localTotal) + ' used';
       return;
@@ -1525,6 +1603,872 @@
         : '';
     } catch (e) {
       els.storageText.textContent = formatBytes(localTotal) + ' used';
+    }
+  }
+
+  /* ------------------------------------------------------------
+     Account and sync (Google Drive)
+
+     Each signed-in person's Drive is the source of truth:
+       Folio/                    files, stored under their original names
+       Folio/covers/             small cover images
+       Folio/folio-index.json    titles, favorites, collections, deletions
+
+     IndexedDB stays on as a per-account cache so the app opens instantly
+     and works offline. Every sync pulls the index, merges it with local
+     changes (newest edit per item wins, deletions are tombstoned), uploads
+     what is new, and writes the index back.
+     ------------------------------------------------------------ */
+  const INDEX_NAME = 'folio-index.json';
+  const FOLDER_NAME = 'Folio';
+  const COVERS_NAME = 'covers';
+  const TOMBSTONE_DAYS = 60;
+  const ACCOUNT_KEY = 'folio:account';
+  const SYNC_PREFIX = 'folio:sync:';
+
+  const sync = {
+    account: null,
+    meta: null,
+    status: 'off',
+    detail: '',
+    running: false,
+    again: false,
+    timer: null,
+    covering: false,
+    lastAuto: 0,
+    driveUsage: null
+  };
+  const coverSkip = new Set();
+  let renderTimer = null;
+
+  const Drive = () => window.FolioDrive;
+  const stamp = (o) => (o && (o.updatedAt || o.addedAt || o.createdAt)) || 0;
+  const touch = (o) => { if (o) o.updatedAt = Date.now(); };
+
+  // Fields a person edits by hand are timestamped one by one, so a rename on
+  // one device and a favorite on another both survive a sync.
+  const DOC_EDITABLE = ['title', 'favorite', 'collectionId'];
+  const DOC_SYSTEM = ['name', 'size', 'type', 'ext', 'kind', 'addedAt', 'numPages', 'snippet', 'colorSeed', 'driveId'];
+  const COLLECTION_EDITABLE = ['name'];
+  const fieldStamp = (o, f) => (o && o.ft && o.ft[f]) || (o && (o.addedAt || o.createdAt)) || 0;
+  function touchField(o, field) {
+    if (!o) return;
+    const now = Date.now();
+    o.updatedAt = now;
+    o.ft = o.ft || {};
+    o.ft[field] = now;
+  }
+  function mergeEditable(local, remote, fields) {
+    for (const f of fields) {
+      if (fieldStamp(remote, f) > fieldStamp(local, f)) {
+        local[f] = remote[f];
+        local.ft = local.ft || {};
+        local.ft[f] = fieldStamp(remote, f);
+      }
+    }
+    local.updatedAt = Math.max(stamp(remote), stamp(local));
+  }
+  const accountDb = (sub) => 'folio-u-' + sub;
+  const sortedKeys = (o) => Object.keys(o || {}).sort().reduce((acc, k) => { acc[k] = o[k]; return acc; }, {});
+  const byId = (a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+
+  function scheduleRender() {
+    clearTimeout(renderTimer);
+    renderTimer = setTimeout(render, 120);
+  }
+
+  /* ---------- persisted account + sync bookkeeping ---------- */
+  function loadAccount() {
+    try {
+      const a = JSON.parse(localStorage.getItem(ACCOUNT_KEY) || 'null');
+      return a && a.sub ? a : null;
+    } catch (e) { return null; }
+  }
+
+  function saveAccount(account) {
+    try {
+      if (account) localStorage.setItem(ACCOUNT_KEY, JSON.stringify(account));
+      else localStorage.removeItem(ACCOUNT_KEY);
+    } catch (e) { /* ignore */ }
+  }
+
+  function emptyMeta() {
+    return { folderId: null, coversId: null, indexId: null, tombstones: {}, dirty: false, lastSync: 0 };
+  }
+
+  function loadMeta(sub) {
+    try {
+      const m = JSON.parse(localStorage.getItem(SYNC_PREFIX + sub) || 'null');
+      if (m) return Object.assign(emptyMeta(), m, { tombstones: m.tombstones || {} });
+    } catch (e) { /* ignore */ }
+    return emptyMeta();
+  }
+
+  function saveMeta() {
+    if (!sync.account) return;
+    try { localStorage.setItem(SYNC_PREFIX + sync.account.sub, JSON.stringify(sync.meta)); } catch (e) { /* ignore */ }
+  }
+
+  function unsyncedCount() {
+    if (!sync.account) return 0;
+    const files = state.docs.filter((d) => !d.driveId || d.coverDirty).length;
+    const deletes = Object.keys(sync.meta.tombstones).filter((id) => !sync.meta.tombstones[id].done).length;
+    return files + deletes + (!files && !deletes && sync.meta.dirty ? 1 : 0);
+  }
+
+  /* ---------- small utilities ---------- */
+  function dataUrlToBlob(url) {
+    const m = /^data:([^;,]+)?(;base64)?,(.*)$/.exec(url || '');
+    if (!m) throw new Error('Bad image data');
+    const bin = m[2] ? atob(m[3]) : decodeURIComponent(m[3]);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    return new Blob([bytes], { type: m[1] || 'image/jpeg' });
+  }
+
+  function blobToDataUrl(blob) {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(String(reader.result));
+      reader.onerror = () => reject(reader.error || new Error('Could not read image'));
+      reader.readAsDataURL(blob);
+    });
+  }
+
+  function mimeFor(doc) {
+    if (doc.type) return doc.type;
+    return kindOf(doc) === 'pdf' ? 'application/pdf' : 'application/octet-stream';
+  }
+
+  function timeAgo(ts) {
+    const s = Math.max(0, (Date.now() - ts) / 1000);
+    if (s < 45) return 'just now';
+    if (s < 3600) return Math.round(s / 60) + ' min ago';
+    if (s < 86400) return Math.round(s / 3600) + ' h ago';
+    return formatShortDate(ts);
+  }
+
+  function initials(name) {
+    const parts = String(name || '?').trim().split(/\s+/).slice(0, 2);
+    return parts.map((p) => p.charAt(0).toUpperCase()).join('') || '?';
+  }
+
+  function avatarHTML(account) {
+    if (account.picture) return '<img src="' + esc(account.picture) + '" alt="" referrerpolicy="no-referrer" />';
+    return esc(initials(account.name || account.email));
+  }
+
+  /* ---------- status UI ---------- */
+  function setStatus(status, detail) {
+    sync.status = status;
+    sync.detail = detail || '';
+    renderAccount();
+  }
+
+  function statusInfo() {
+    switch (sync.status) {
+      case 'syncing':
+        return { cls: 'is-busy', text: sync.detail || 'Syncing…', action: '', chip: 'Syncing' };
+      case 'idle':
+        return {
+          cls: 'is-ok',
+          text: sync.meta && sync.meta.lastSync ? 'Synced ' + timeAgo(sync.meta.lastSync) : 'Up to date',
+          action: 'Sync now',
+          chip: 'Synced'
+        };
+      case 'paused':
+        return { cls: 'is-warn', text: 'Sync paused', action: 'Reconnect', chip: 'Reconnect' };
+      case 'offline':
+        return { cls: '', text: 'Offline. Will sync later', action: 'Retry', chip: 'Offline' };
+      case 'error':
+        return { cls: 'is-warn', text: sync.detail || 'Sync problem', action: 'Retry', chip: 'Sync issue' };
+      default:
+        return { cls: '', text: '', action: '', chip: '' };
+    }
+  }
+
+  function renderAccount() {
+    const account = sync.account;
+    els.accountOut.hidden = !!account;
+    els.accountIn.hidden = !account;
+    els.syncChip.hidden = false;
+
+    if (!account) {
+      els.syncChip.className = 'sync-chip';
+      els.syncChip.setAttribute('aria-label', 'Sign in with Google to sync');
+      els.syncChipIcon.innerHTML = icon('cloud');
+      els.syncChipLabel.textContent = 'Sign in';
+      return;
+    }
+
+    const info = statusInfo();
+    els.accountAvatar.innerHTML = avatarHTML(account);
+    els.accountName.textContent = account.name || account.email;
+    els.accountEmail.textContent = account.email || '';
+    els.syncDot.className = 'sync-dot ' + info.cls;
+    els.syncText.textContent = info.text;
+    els.syncText.title = info.text;
+    els.syncAction.hidden = !info.action;
+    els.syncAction.textContent = info.action;
+
+    els.syncChip.className = 'sync-chip is-signed-in' + (info.cls === 'is-warn' ? ' is-warn' : '');
+    els.syncChip.setAttribute('aria-label', 'Account: ' + (account.email || account.name) + '. ' + info.text);
+    els.syncChipIcon.innerHTML = '<span class="avatar">' + avatarHTML(account) + '</span><span class="sync-dot ' + info.cls + '"></span>';
+    els.syncChipLabel.textContent = info.chip;
+  }
+
+  /* ---------- sign in / out ---------- */
+  function authErrorText(err) {
+    const msg = err && err.message ? err.message : '';
+    return msg || 'Could not sign in. Please try again.';
+  }
+
+  async function signIn() {
+    const api = Drive();
+    if (!api || !api.configured()) {
+      toast('Google sign-in isn’t set up yet. Add your client ID to config.js (see the README).', 'warn', 7000);
+      return;
+    }
+    els.signInBtn.disabled = true;
+    try {
+      await api.requestToken({ prompt: '' });
+      const profile = await api.fetchProfile();
+      await activateAccount({
+        sub: profile.sub,
+        name: profile.name || profile.email || 'Google account',
+        email: profile.email || '',
+        picture: profile.picture || ''
+      });
+    } catch (err) {
+      console.warn(err);
+      toast(authErrorText(err), 'warn', 6000);
+    } finally {
+      els.signInBtn.disabled = false;
+    }
+  }
+
+  async function activateAccount(account) {
+    saveAccount(account);
+    sync.account = account;
+    sync.meta = loadMeta(account.sub);
+    sync.driveUsage = null;
+    setStatus('syncing', 'Connecting to Drive…');
+
+    await switchDb(accountDb(account.sub));
+    const moved = await adoptGuestLibrary();
+    render();
+    updateStorage();
+
+    await runSync();
+    if (moved) toast(moved + ' document' + (moved === 1 ? '' : 's') + ' from this browser added to your Google Drive');
+    else if (sync.status === 'idle') toast('Signed in as ' + (account.email || account.name));
+  }
+
+  async function reconnect() {
+    const api = Drive();
+    if (!sync.account || !api) return false;
+    if (api.hasToken()) return true;
+    try {
+      setStatus('syncing', 'Reconnecting…');
+      await api.requestToken({ prompt: '', hint: sync.account.email });
+      const profile = await api.fetchProfile();
+      if (profile.sub !== sync.account.sub) {
+        api.revoke();
+        setStatus('paused');
+        toast('That is a different Google account (' + (profile.email || 'unknown') + '). Sign in as ' + sync.account.email + ', or sign out first.', 'warn', 8000);
+        return false;
+      }
+      return true;
+    } catch (err) {
+      console.warn(err);
+      setStatus('paused');
+      if (err && !/cancel|superseded/i.test(err.message || '')) toast(authErrorText(err), 'warn', 6000);
+      return false;
+    }
+  }
+
+  async function signOut() {
+    if (!sync.account) return;
+    const n = unsyncedCount();
+    const ok = await askConfirm({
+      title: 'Sign out of Folio?',
+      body: 'Your library stays safe in your Google Drive. Folio will remove its copy from this device.' +
+        (n ? ' ' + n + ' change' + (n === 1 ? '' : 's') + ' haven’t synced yet and will be lost.' : ''),
+      confirmText: 'Sign out'
+    });
+    if (!ok) return;
+
+    const sub = sync.account.sub;
+    clearTimeout(sync.timer);
+    closeReader();
+    try { Drive().revoke(); } catch (e) { /* ignore */ }
+    saveAccount(null);
+    try { localStorage.removeItem(SYNC_PREFIX + sub); } catch (e) { /* ignore */ }
+    sync.account = null;
+    sync.meta = null;
+    sync.driveUsage = null;
+    coverSkip.clear();
+    setStatus('off');
+
+    await deleteDb(accountDb(sub));
+    await switchDb(GUEST_DB);
+    state.view = 'all';
+    render();
+    updateStorage();
+    toast('Signed out');
+  }
+
+  async function loadLibrary() {
+    const [docs, collections] = await Promise.all([dbGetAll('docs'), dbGetAll('collections')]);
+    state.docs = docs || [];
+    state.collections = collections || [];
+    if (state.view.indexOf('collection:') === 0 && !state.collections.some((c) => c.id === state.view.slice(11))) {
+      state.view = 'all';
+    }
+  }
+
+  async function switchDb(name) {
+    dbName = name;
+    await openDB(name);
+    await loadLibrary();
+  }
+
+  /** Move a pre-sign-in (guest) library into the account's cache so it uploads. */
+  async function adoptGuestLibrary() {
+    if (dbName === GUEST_DB) return 0;
+    let guestDocs = [];
+    let guestCollections = [];
+    try {
+      const got = await Promise.all([
+        dbReqOn(GUEST_DB, 'docs', 'readonly', (s) => s.getAll()),
+        dbReqOn(GUEST_DB, 'collections', 'readonly', (s) => s.getAll())
+      ]);
+      guestDocs = got[0] || [];
+      guestCollections = got[1] || [];
+    } catch (e) {
+      return 0;
+    }
+    if (!guestDocs.length && !guestCollections.length) return 0;
+
+    let moved = 0;
+    let failed = 0;
+    const now = Date.now();
+
+    for (const c of guestCollections) {
+      if (state.collections.some((x) => x.id === c.id)) continue;
+      c.updatedAt = now;
+      try { await dbPut('collections', c); state.collections.push(c); } catch (e) { failed++; }
+    }
+
+    for (const d of guestDocs) {
+      if (state.docs.some((x) => x.id === d.id || (x.name === d.name && x.size === d.size))) continue;
+      let file = null;
+      try { file = await dbReqOn(GUEST_DB, 'files', 'readonly', (s) => s.get(d.id)); } catch (e) { /* ignore */ }
+      if (!file || !file.blob) { failed++; continue; }
+      d.updatedAt = now;
+      d.driveId = null;
+      d.coverId = null;
+      d.coverDirty = !!d.thumb;
+      try {
+        await dbPut('files', { id: d.id, blob: file.blob });
+        await dbPut('docs', d);
+        state.docs.push(d);
+        moved++;
+      } catch (e) { failed++; }
+    }
+
+    if (!failed) await deleteDb(GUEST_DB);
+    return moved;
+  }
+
+  /* ---------- scheduling ---------- */
+  function queueSync(delay) {
+    if (!sync.account) return;
+    sync.meta.dirty = true;
+    saveMeta();
+    if (sync.running) { sync.again = true; return; }
+    clearTimeout(sync.timer);
+
+    if (!Drive().hasToken()) {
+      setStatus('paused');
+      // A change was just made by hand, so the browser will allow a quick
+      // re-authorisation. Try it at most once a minute.
+      if (Date.now() - sync.lastAuto > 60000) {
+        sync.lastAuto = Date.now();
+        reconnect().then((ok) => { if (ok) runSync(); });
+      }
+      return;
+    }
+    sync.timer = setTimeout(runSync, delay == null ? 1500 : delay);
+  }
+
+  async function syncNow() {
+    if (!sync.account) return;
+    if (!Drive().hasToken() && !(await reconnect())) return;
+    runSync();
+  }
+
+  function onChipClick() {
+    if (!sync.account) signIn();
+    else if (sync.status !== 'syncing') syncNow();
+  }
+
+  function startSyncTimers() {
+    setInterval(() => {
+      if (!sync.account || document.hidden) return;
+      renderAccount();
+    }, 30000);
+    setInterval(() => {
+      if (!sync.account || document.hidden || sync.running) return;
+      if (Drive().hasToken()) runSync();
+    }, 120000);
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden || !sync.account || sync.running || !Drive().hasToken()) return;
+      if (Date.now() - (sync.meta.lastSync || 0) > 30000) runSync();
+    });
+    window.addEventListener('online', () => {
+      if (sync.account && Drive().hasToken()) queueSync(500);
+    });
+  }
+
+  /* ---------- the sync itself ---------- */
+  class Cancelled extends Error {
+    constructor() { super('cancelled'); this.cancelled = true; }
+  }
+
+  async function runSync() {
+    const account = sync.account;
+    if (!account) return;
+    if (sync.running) { sync.again = true; return; }
+    if (!Drive().hasToken()) { setStatus('paused'); return; }
+
+    sync.running = true;
+    clearTimeout(sync.timer);
+    setStatus('syncing', 'Syncing…');
+    try {
+      do {
+        sync.again = false;
+        await syncOnce(account);
+      } while (sync.again && sync.account === account);
+      if (sync.account !== account) return;
+      sync.meta.lastSync = Date.now();
+      saveMeta();
+      setStatus('idle');
+      render();
+      updateStorage(true);
+      fetchCovers();
+    } catch (err) {
+      if (err && err.cancelled) return;
+      if (err && err.needAuth) setStatus('paused');
+      else if (err && err.offline) setStatus('offline');
+      else {
+        console.error(err);
+        setStatus('error', (err && err.message) || 'Sync failed');
+      }
+      render();
+    } finally {
+      sync.running = false;
+    }
+  }
+
+  async function syncOnce(account) {
+    const alive = () => { if (sync.account !== account) throw new Cancelled(); };
+    sync.meta.dirty = false;
+    saveMeta();
+
+    await ensureLayout();
+    alive();
+    const remote = await pullIndex();
+    alive();
+    await mergeRemote(remote);
+    alive();
+    render();
+    await pushPending(alive);
+    alive();
+    await pushDeletes(alive);
+    alive();
+    await pushIndex(remote);
+    alive();
+  }
+
+  async function ensureLayout() {
+    const api = Drive();
+    const meta = sync.meta;
+    let reset = false;
+
+    if (meta.folderId) {
+      try {
+        const info = await api.getMeta(meta.folderId, 'id,trashed');
+        if (!info || info.trashed) reset = true;
+      } catch (e) {
+        if (e.notFound) reset = true;
+        else throw e;
+      }
+    }
+
+    if (!meta.folderId || reset) {
+      meta.folderId = await api.ensureFolder(FOLDER_NAME);
+      meta.coversId = null;
+      meta.indexId = null;
+      if (reset) {
+        // The Folio folder was deleted in Drive: re-upload everything we still hold.
+        for (const doc of state.docs) {
+          doc.driveId = null;
+          doc.coverId = null;
+          doc.coverDirty = !!doc.thumb;
+          touch(doc);
+          try { await dbPut('docs', doc); } catch (e) { /* ignore */ }
+        }
+      }
+    }
+    if (!meta.coversId) meta.coversId = await api.ensureFolder(COVERS_NAME, meta.folderId);
+    saveMeta();
+  }
+
+  async function pullIndex() {
+    const api = Drive();
+    const meta = sync.meta;
+    if (!meta.indexId) {
+      const found = await api.findFile(INDEX_NAME, meta.folderId);
+      if (found) meta.indexId = found.id;
+    }
+    if (!meta.indexId) return null;
+
+    let text;
+    try {
+      text = await api.downloadText(meta.indexId);
+    } catch (e) {
+      if (e.notFound) { meta.indexId = null; return null; }
+      throw e;
+    }
+    let data;
+    try { data = JSON.parse(text); } catch (e) {
+      throw new Error('The library index in your Drive is unreadable.');
+    }
+    return {
+      text: text,
+      docs: Array.isArray(data.docs) ? data.docs : [],
+      collections: Array.isArray(data.collections) ? data.collections : [],
+      tombstones: data.tombstones && typeof data.tombstones === 'object' ? data.tombstones : {}
+    };
+  }
+
+  async function removeLocalDoc(id) {
+    try { await Promise.all([dbDelete('docs', id), dbDelete('files', id)]); } catch (e) { /* ignore */ }
+    state.docs = state.docs.filter((d) => d.id !== id);
+    if (state.readerDocId === id) closeReader();
+  }
+
+  async function mergeRemote(remote) {
+    if (!remote) return;
+    const meta = sync.meta;
+
+    // 1. Learn about deletions made elsewhere.
+    for (const id of Object.keys(remote.tombstones)) {
+      const theirs = remote.tombstones[id] || {};
+      const mine = meta.tombstones[id];
+      if (!mine || mine.ts < theirs.ts) {
+        meta.tombstones[id] = {
+          ts: theirs.ts || Date.now(),
+          kind: theirs.kind === 'c' ? 'c' : 'd',
+          driveId: mine ? mine.driveId : null,
+          coverId: mine ? mine.coverId : null,
+          done: mine ? !!mine.done : true
+        };
+      }
+    }
+
+    // 2. Apply every deletion to what we hold locally (unless edited since).
+    for (const id of Object.keys(meta.tombstones)) {
+      const t = meta.tombstones[id];
+      if (t.kind === 'c') {
+        const c = state.collections.find((x) => x.id === id);
+        if (!c) continue;
+        if (stamp(c) > t.ts) { delete meta.tombstones[id]; continue; }
+        try { await dbDelete('collections', id); } catch (e) { /* ignore */ }
+        state.collections = state.collections.filter((x) => x.id !== id);
+      } else {
+        const d = state.docs.find((x) => x.id === id);
+        if (!d) continue;
+        if (stamp(d) > t.ts) {
+          delete meta.tombstones[id];
+          d.driveId = null;
+          d.coverId = null;
+          d.coverDirty = !!d.thumb;
+          try { await dbPut('docs', d); } catch (e) { /* ignore */ }
+          continue;
+        }
+        t.driveId = t.driveId || d.driveId || null;
+        t.coverId = t.coverId || d.coverId || null;
+        if (t.driveId || t.coverId) t.done = false;
+        await removeLocalDoc(id);
+      }
+    }
+    saveMeta();
+
+    // 3. Collections from the index.
+    for (const rc of remote.collections) {
+      if (!rc || !rc.id) continue;
+      const t = meta.tombstones[rc.id];
+      if (t && t.ts >= stamp(rc)) continue;
+      const local = state.collections.find((c) => c.id === rc.id);
+      if (!local) {
+        const created = { id: rc.id, name: rc.name, color: rc.color, createdAt: rc.createdAt, updatedAt: rc.updatedAt, ft: rc.ft || {} };
+        try { await dbPut('collections', created); } catch (e) { continue; }
+        state.collections.push(created);
+      } else {
+        if (stamp(rc) > stamp(local)) { local.color = rc.color; local.createdAt = rc.createdAt; }
+        mergeEditable(local, rc, COLLECTION_EDITABLE);
+        try { await dbPut('collections', local); } catch (e) { /* ignore */ }
+      }
+    }
+
+    // 4. Documents from the index.
+    for (const r of remote.docs) {
+      if (!r || !r.id) continue;
+      const t = meta.tombstones[r.id];
+      if (t && t.kind !== 'c' && t.ts >= stamp(r)) continue;
+      const local = state.docs.find((d) => d.id === r.id);
+
+      if (!local) {
+        const doc = Object.assign({ lastOpenedAt: 0, thumb: null, coverDirty: false }, r);
+        try { await dbPut('docs', doc); } catch (e) { continue; }
+        state.docs.push(doc);
+        continue;
+      }
+
+      if (!local.driveId && r.driveId) {
+        local.driveId = r.driveId;
+        if (!local.coverId) local.coverId = r.coverId || null;
+      }
+      if (stamp(r) > stamp(local)) {
+        for (const k of DOC_SYSTEM) if (k in r) local[k] = r[k];
+        if (!local.coverDirty) {
+          if ((r.coverId || null) !== (local.coverId || null)) local.thumb = null;
+          local.coverId = r.coverId || null;
+        }
+      }
+      mergeEditable(local, r, DOC_EDITABLE);
+      try { await dbPut('docs', local); } catch (e) { /* ignore */ }
+    }
+
+    if (state.view.indexOf('collection:') === 0 && !state.collections.some((c) => c.id === state.view.slice(11))) {
+      state.view = 'all';
+    }
+  }
+
+  async function pushPending(alive) {
+    const api = Drive();
+    const meta = sync.meta;
+
+    // The same file added on two devices (or migrated from a guest library)
+    // should not be uploaded twice.
+    const known = new Map();
+    state.docs.filter((d) => d.driveId).forEach((d) => known.set(d.name + '|' + d.size, d));
+    for (const d of state.docs.filter((x) => !x.driveId)) {
+      if (known.has(d.name + '|' + d.size)) await removeLocalDoc(d.id);
+    }
+
+    const todo = state.docs.filter((d) => !d.driveId);
+    let n = 0;
+    for (const doc of todo) {
+      alive();
+      n++;
+      let file = null;
+      try { file = await dbGet('files', doc.id); } catch (e) { /* ignore */ }
+      if (!file || !file.blob) continue;
+
+      const label = 'Uploading ' + n + ' of ' + todo.length;
+      setStatus('syncing', label + '…');
+      const res = await api.uploadFile({
+        name: doc.name || doc.title,
+        mimeType: mimeFor(doc),
+        parentId: meta.folderId,
+        blob: file.blob,
+        appProperties: { folioId: doc.id },
+        onProgress: (p) => {
+          if (p > 0 && p < 1) setStatus('syncing', label + ' · ' + Math.round(p * 100) + '%');
+        }
+      });
+
+      if (!state.docs.some((d) => d.id === doc.id)) {
+        // Deleted while it was uploading: don't leave an orphan in Drive.
+        try { await api.trash(res.id); } catch (e) { /* ignore */ }
+        continue;
+      }
+      doc.driveId = res.id;
+      touch(doc);
+      try { await dbPut('docs', doc); } catch (e) { /* ignore */ }
+    }
+
+    for (const doc of state.docs.filter((d) => d.coverDirty && d.thumb)) {
+      alive();
+      let blob;
+      try { blob = dataUrlToBlob(doc.thumb); } catch (e) { doc.coverDirty = false; continue; }
+      const res = await api.uploadFile({
+        name: 'cover-' + doc.id + '.jpg',
+        mimeType: 'image/jpeg',
+        parentId: meta.coversId,
+        blob: blob,
+        existingId: doc.coverId || undefined
+      });
+      if (!state.docs.some((d) => d.id === doc.id)) {
+        try { await api.trash(res.id); } catch (e) { /* ignore */ }
+        continue;
+      }
+      doc.coverId = res.id;
+      doc.coverDirty = false;
+      touch(doc);
+      try { await dbPut('docs', doc); } catch (e) { /* ignore */ }
+    }
+  }
+
+  async function pushDeletes(alive) {
+    const api = Drive();
+    const meta = sync.meta;
+    for (const id of Object.keys(meta.tombstones)) {
+      const t = meta.tombstones[id];
+      if (t.done) continue;
+      alive();
+      try {
+        if (t.driveId) await api.trash(t.driveId);
+        if (t.coverId) await api.trash(t.coverId);
+        t.done = true;
+      } catch (e) {
+        if (e.needAuth || e.offline) throw e;
+        console.warn('Could not remove ' + id + ' from Drive', e);
+      }
+    }
+    const cutoff = Date.now() - TOMBSTONE_DAYS * 864e5;
+    for (const id of Object.keys(meta.tombstones)) {
+      const t = meta.tombstones[id];
+      if (t.done && t.ts < cutoff) delete meta.tombstones[id];
+    }
+    saveMeta();
+  }
+
+  function indexBody() {
+    const docs = state.docs.filter((d) => d.driveId).slice().sort(byId).map((d) => ({
+      id: d.id,
+      name: d.name,
+      title: d.title,
+      size: d.size,
+      type: d.type || '',
+      ext: d.ext || '',
+      kind: d.kind || kindOf(d),
+      addedAt: d.addedAt,
+      collectionId: d.collectionId || null,
+      favorite: !!d.favorite,
+      numPages: d.numPages || null,
+      snippet: d.snippet || null,
+      colorSeed: d.colorSeed != null ? d.colorSeed : null,
+      driveId: d.driveId,
+      coverId: d.coverId || null,
+      updatedAt: stamp(d),
+      ft: sortedKeys(d.ft)
+    }));
+    const collections = state.collections.slice().sort(byId).map((c) => ({
+      id: c.id, name: c.name, color: c.color, createdAt: c.createdAt || 0, updatedAt: stamp(c), ft: sortedKeys(c.ft)
+    }));
+    const tombstones = {};
+    Object.keys(sync.meta.tombstones).sort().forEach((id) => {
+      const t = sync.meta.tombstones[id];
+      tombstones[id] = { ts: t.ts, kind: t.kind === 'c' ? 'c' : 'd' };
+    });
+    return JSON.stringify({ v: 1, docs: docs, collections: collections, tombstones: tombstones });
+  }
+
+  async function pushIndex(remote) {
+    const meta = sync.meta;
+    const body = indexBody();
+    if (remote && remote.text === body) return;
+    const res = await Drive().uploadFile({
+      name: INDEX_NAME,
+      mimeType: 'application/json',
+      parentId: meta.folderId,
+      blob: new Blob([body], { type: 'application/json' }),
+      existingId: meta.indexId || undefined
+    });
+    meta.indexId = res.id;
+    saveMeta();
+  }
+
+  /** Download cover images that other devices uploaded (a few at a time). */
+  async function fetchCovers() {
+    const api = Drive();
+    if (sync.covering || !sync.account || !api.hasToken()) return;
+    const account = sync.account;
+    sync.covering = true;
+    try {
+      const need = state.docs.filter((d) => d.coverId && !d.thumb && !coverSkip.has(d.id));
+      let next = 0;
+      const worker = async () => {
+        while (next < need.length && sync.account === account) {
+          const d = need[next++];
+          try {
+            const blob = await api.downloadBlob(d.coverId);
+            const url = await blobToDataUrl(blob);
+            if (!state.docs.includes(d)) continue;
+            d.thumb = url;
+            await dbPut('docs', d);
+            scheduleRender();
+          } catch (e) {
+            if (e.needAuth) return;
+            coverSkip.add(d.id);
+          }
+        }
+      };
+      await Promise.all([worker(), worker(), worker()]);
+    } finally {
+      sync.covering = false;
+    }
+  }
+
+  function recordTombstone(kind, obj) {
+    if (!sync.account) return;
+    const driveId = obj.driveId || null;
+    const coverId = obj.coverId || null;
+    sync.meta.tombstones[obj.id] = {
+      ts: Date.now(),
+      kind: kind,
+      driveId: driveId,
+      coverId: coverId,
+      done: !(driveId || coverId)
+    };
+    saveMeta();
+  }
+
+  /** The file's bytes: from this device if cached, otherwise from Drive. */
+  async function getFileBlob(doc) {
+    let file = null;
+    try { file = await dbGet('files', doc.id); } catch (e) { /* ignore */ }
+    if (file && file.blob) return file.blob;
+
+    if (!doc.driveId || !sync.account) {
+      toast('That file is missing from storage. Try adding it again.', 'warn', 5000);
+      return null;
+    }
+    if (!Drive().hasToken()) {
+      if (!(await reconnect())) {
+        toast('Reconnect to Google to download this file.', 'warn', 5000);
+        return null;
+      }
+      runSync();
+    }
+
+    toast('Downloading “' + doc.title + '” from Google Drive…');
+    try {
+      let blob = await Drive().downloadBlob(doc.driveId);
+      const type = mimeFor(doc);
+      if (blob.type !== type) blob = new Blob([blob], { type: type });
+      try { await dbPut('files', { id: doc.id, blob: blob }); } catch (e) { /* keep going without caching */ }
+      updateStorage();
+      return blob;
+    } catch (err) {
+      if (err.needAuth) { setStatus('paused'); toast('Reconnect to Google to download this file.', 'warn', 5000); }
+      else if (err.notFound) toast('That file is no longer in your Google Drive.', 'warn', 6000);
+      else toast(err.offline ? 'You’re offline, so that file can’t be downloaded yet.' : 'Could not download that file.', 'warn', 6000);
+      return null;
     }
   }
 
@@ -1654,6 +2598,11 @@
     $$('.nav-item[data-view]').forEach((btn) => btn.addEventListener('click', () => setView(btn.dataset.view)));
 
     els.newCollectionBtn.addEventListener('click', newCollection);
+
+    els.signInBtn.addEventListener('click', signIn);
+    els.signOutBtn.addEventListener('click', signOut);
+    els.syncChip.addEventListener('click', onChipClick);
+    els.syncAction.addEventListener('click', syncNow);
 
     els.collectionList.addEventListener('click', (e) => {
       const more = e.target.closest('[data-act="collection-menu"]');
