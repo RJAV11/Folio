@@ -4,13 +4,7 @@ A quiet home for your documents. Folio is a single-page library for PDFs and oth
 
 There is no Folio server and no database. Your files go from your browser straight to your Drive.
 
-## Run it
 
-```bash
-npm start
-```
-
-Open <http://localhost:4173>. No install, no build step, no dependencies.
 
 ## Turn on Google sync (one-time, about 5 minutes)
 
