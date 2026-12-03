@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Folio — a quiet home for your documents</title>
-  <meta name="description" content="A private document library that lives in your browser. Keep PDFs, images, notes, and more in one place — no account, no upload." />
+  <meta name="description" content="A private document library for PDFs and more. Sign in with Google to keep it in your own Drive and open it on any device, or use it without an account." />
   <meta name="theme-color" content="#EDEEE6" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
@@ -42,6 +42,7 @@
     <symbol id="i-chevron" viewBox="0 0 24 24"><path d="M6 9.5l6 6 6-6"/></symbol>
     <symbol id="i-file" viewBox="0 0 24 24"><path d="M13 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V9z"/><path d="M13 3v6h6"/></symbol>
     <symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3 2"/></symbol>
+    <symbol id="i-cloud" viewBox="0 0 24 24"><path d="M6.8 18.5h10.4a3.6 3.6 0 0 0 .6-7.15 5.6 5.6 0 0 0-10.7-1.3A4.2 4.2 0 0 0 6.8 18.5z"/></symbol>
     <symbol id="i-alert" viewBox="0 0 24 24"><path d="M12 4l9 16H3z"/><path d="M12 10v4M12 17h.01"/></symbol>
   </svg>
 
@@ -88,12 +89,38 @@
       </div>
 
       <div class="sidebar-foot">
+        <section class="account" aria-label="Google account and sync">
+          <div class="account-out" id="accountOut">
+            <p class="account-title">Open your library anywhere</p>
+            <p class="account-text">Sign in with Google and Folio keeps your files in your own Google Drive.</p>
+            <button class="btn btn-google btn-block" id="signInBtn" type="button">
+              <svg class="g-logo" viewBox="0 0 48 48" aria-hidden="true"><path fill="#EA4335" d="M24 9.5c3.54 0 6.71 1.22 9.21 3.6l6.85-6.85C35.9 2.38 30.47 0 24 0 14.62 0 6.51 5.38 2.56 13.22l7.98 6.19C12.43 13.72 17.74 9.5 24 9.5z"/><path fill="#4285F4" d="M46.98 24.55c0-1.57-.15-3.09-.38-4.55H24v9.02h12.94c-.58 2.96-2.26 5.48-4.78 7.18l7.73 6c4.51-4.18 7.09-10.36 7.09-17.65z"/><path fill="#FBBC05" d="M10.53 28.59c-.48-1.45-.76-2.99-.76-4.59s.27-3.14.76-4.59l-7.98-6.19C.92 16.46 0 20.12 0 24c0 3.88.92 7.54 2.56 10.78l7.97-6.19z"/><path fill="#34A853" d="M24 48c6.48 0 11.93-2.13 15.89-5.81l-7.73-6c-2.15 1.45-4.92 2.3-8.16 2.3-6.26 0-11.57-4.22-13.47-9.91l-7.98 6.19C6.51 42.62 14.62 48 24 48z"/></svg>
+              <span>Sign in with Google</span>
+            </button>
+          </div>
+          <div class="account-in" id="accountIn" hidden>
+            <div class="account-who">
+              <span class="avatar" id="accountAvatar" aria-hidden="true"></span>
+              <span class="account-id">
+                <span class="account-name" id="accountName"></span>
+                <span class="account-email" id="accountEmail"></span>
+              </span>
+            </div>
+            <div class="sync-line" aria-live="polite">
+              <span class="sync-dot" id="syncDot" aria-hidden="true"></span>
+              <span class="sync-text" id="syncText"></span>
+              <button class="link-btn" id="syncAction" type="button" hidden></button>
+            </div>
+            <button class="link-btn link-btn-quiet" id="signOutBtn" type="button">Sign out</button>
+          </div>
+        </section>
+
         <div class="storage">
-          <div class="storage-head"><span>Browser storage</span><span id="storageText">—</span></div>
+          <div class="storage-head"><span id="storageLabel">Browser storage</span><span id="storageText">—</span></div>
           <div class="meter" role="presentation"><span id="storageBar"></span></div>
           <p class="storage-note">
             <svg class="icon" aria-hidden="true"><use href="#i-lock"/></svg>
-            Files stay on this device
+            <span id="storageNote">Files stay on this device</span>
           </p>
         </div>
       </div>
@@ -117,6 +144,10 @@
         </div>
 
         <div class="topbar-actions">
+          <button class="sync-chip" id="syncChip" type="button" aria-label="Sign in with Google" hidden>
+            <span class="sync-chip-icon" id="syncChipIcon"></span>
+            <span class="sync-chip-label" id="syncChipLabel">Sign in</span>
+          </button>
           <button class="icon-btn" id="themeBtn" aria-label="Switch theme" title="Switch theme">
             <span id="themeIcon" style="display:grid;place-items:center"></span>
           </button>
@@ -256,6 +287,8 @@
 
   <div class="toasts" id="toasts" aria-live="polite"></div>
   <input type="file" id="fileInput" multiple hidden />
+  <script src="config.js"></script>
+  <script src="drive.js"></script>
   <script src="app.js"></script>
 </body>
 </html>
