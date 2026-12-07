@@ -6,24 +6,6 @@ There is no Folio server and no database. Your files go from your browser straig
 
 
 
-## Turn on Google sync (one-time, about 5 minutes)
-
-Folio works without this, but the Sign in button needs a Google OAuth client ID. It's free and you only do it once.
-
-1. Go to the [Google Cloud console](https://console.cloud.google.com/) and create a project (call it "Folio").
-2. **APIs & Services → Library** → search for **Google Drive API** → **Enable**.
-3. Open the **OAuth consent screen** (now called *Google Auth Platform*):
-   - User type **External**, app name **Folio**, your email as support and developer contact.
-   - Under **Data Access / Scopes**, add `.../auth/drive.file` (plus the basic `openid`, `email`, `profile`). Do **not** add the full `.../auth/drive` scope.
-4. **Credentials → Create credentials → OAuth client ID → Web application.** Under **Authorized JavaScript origins** add:
-   - `http://localhost:4173` (for local use)
-   - `https://YOUR-USERNAME.github.io` (your GitHub Pages address: origin only, no path, no trailing slash)
-
-   Leave redirect URIs empty. Folio doesn't use them.
-5. Copy the client ID (it ends in `.apps.googleusercontent.com`) into **`config.js`**.
-6. While the consent screen is in **Testing**, only Google accounts you list under *Test users* can sign in. To let anyone sign in, publish the app (*Audience → Publish app*). Google may show an "unverified app" notice until it has reviewed your app's branding. `drive.file` is a low-risk scope, so this is the lighter verification path, but check Google's current requirements.
-
-The client ID is public by design. Never put a client *secret* in Folio. It doesn't need one.
 
 ## How it works
 
