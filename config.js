@@ -7,5 +7,5 @@
  * Folio doesn't need one.
  */
 window.FOLIO_CONFIG = {
-  GOOGLE_CLIENT_ID: 'PASTE_YOUR_CLIENT_ID.apps.googleusercontent.com'
+  GOOGLE_CLIENT_ID: '573315415683-9vogt0aqjtd6ofuvdsta3mu62bdl4p4k.apps.googleusercontent.com'
 };
