@@ -79,7 +79,8 @@
     readerDocId: null,
     readerUrl: null,
     busy: false,
-    color: COLLECTION_COLORS[0]
+    color: COLLECTION_COLORS[0],
+    expanded: new Set()
   };
 
   const settings = { theme: 'light', layout: 'grid', sort: 'recent' };
@@ -275,6 +276,119 @@
   const visibleDocs = () => filterAndSort();
 
   /* ------------------------------------------------------------
+     Folder tree (folders can hold documents and other folders)
+     ------------------------------------------------------------ */
+  const MAX_DEPTH = 6;
+  const EXPANDED_KEY = 'folio:expanded';
+
+  const collectionById = (id) => (id ? state.collections.find((c) => c.id === id) || null : null);
+  const parentOfCollection = (c) => collectionById(c && c.parentId);
+  const byPinThenOrder = (a, b) => (Number(!!b.pinned) - Number(!!a.pinned)) || ((a.createdAt || 0) - (b.createdAt || 0));
+
+  /** Direct subfolders. A folder whose parent is missing counts as top level. */
+  function childrenOf(parentId) {
+    const want = parentId || null;
+    return state.collections
+      .filter((c) => (parentOfCollection(c) ? c.parentId : null) === want)
+      .sort(byPinThenOrder);
+  }
+
+  function descendantIds(id) {
+    const out = [];
+    const seen = new Set([id]);
+    const stack = [id];
+    while (stack.length) {
+      const cur = stack.pop();
+      for (const c of state.collections) {
+        if (c.parentId === cur && !seen.has(c.id)) { seen.add(c.id); out.push(c.id); stack.push(c.id); }
+      }
+    }
+    return out;
+  }
+
+  /** Root → folder, guarded against cycles. */
+  function pathTo(id) {
+    const path = [];
+    const seen = new Set();
+    let c = collectionById(id);
+    while (c && !seen.has(c.id)) { seen.add(c.id); path.unshift(c); c = parentOfCollection(c); }
+    return path;
+  }
+
+  const depthOf = (id) => pathTo(id).length;
+
+  function heightOf(id, seen) {
+    seen = seen || new Set();
+    if (seen.has(id)) return 0;
+    seen.add(id);
+    const kids = state.collections.filter((c) => c.parentId === id);
+    return 1 + (kids.length ? Math.max.apply(null, kids.map((k) => heightOf(k.id, seen))) : 0);
+  }
+
+  function flattenTree(skip) {
+    const out = [];
+    const walk = (parentId, depth) => {
+      for (const c of childrenOf(parentId)) {
+        if (skip && skip.has(c.id)) continue;
+        out.push({ c: c, depth: depth });
+        walk(c.id, depth + 1);
+      }
+    };
+    walk(null, 0);
+    return out;
+  }
+
+  function docsInFolder(id, deep) {
+    const ids = new Set([id]);
+    if (deep) descendantIds(id).forEach((x) => ids.add(x));
+    return state.docs.filter((d) => ids.has(d.collectionId));
+  }
+
+  const docCountDeep = (id) => docsInFolder(id, true).length;
+
+  function loadExpanded() {
+    try { state.expanded = new Set(JSON.parse(localStorage.getItem(EXPANDED_KEY) || '[]')); } catch (e) { /* ignore */ }
+  }
+
+  function saveExpanded() {
+    try { localStorage.setItem(EXPANDED_KEY, JSON.stringify(Array.from(state.expanded))); } catch (e) { /* ignore */ }
+  }
+
+  /**
+   * Two devices can move folders into each other at once, which makes a loop.
+   * Cut the loop at its member with the smallest id so every device makes the
+   * same choice and they converge. Folders that merely hang off a loop keep
+   * their place.
+   */
+  async function repairTree() {
+    let fixed = 0;
+    for (let guard = 0; guard <= state.collections.length; guard++) {
+      let victim = null;
+      for (const start of state.collections) {
+        const path = [];
+        const index = new Map();
+        let cur = start;
+        while (cur && !index.has(cur.id)) {
+          index.set(cur.id, path.length);
+          path.push(cur);
+          cur = collectionById(cur.parentId);
+        }
+        if (cur) {
+          const loop = path.slice(index.get(cur.id));
+          victim = loop.reduce((a, b) => (a.id < b.id ? a : b));
+          break;
+        }
+      }
+      if (!victim) break;
+      victim.parentId = null;
+      touchField(victim, 'parentId');
+      try { await dbPut('collections', victim); } catch (e) { /* ignore */ }
+      fixed++;
+    }
+    return fixed;
+  }
+
+  /* ------------------------------------------------------------
      Settings
      ------------------------------------------------------------ */
   function loadSettings() {
@@ -372,6 +486,7 @@
   async function init() {
     cacheEls();
     loadSettings();
+    loadExpanded();
     applyTheme();
     applyLayout();
     bindEvents();
@@ -424,7 +539,8 @@
       'confirmTitle', 'confirmBody', 'confirmOk', 'confirmCancel', 'moveDialog', 'moveList',
       'moveCancel', 'toasts', 'syncChip', 'syncChipIcon', 'syncChipLabel', 'accountOut', 'accountIn',
       'signInBtn', 'signOutBtn', 'accountAvatar', 'accountName', 'accountEmail', 'syncDot', 'syncText',
-      'syncAction', 'storageLabel', 'storageNote'
+      'syncAction', 'storageLabel', 'storageNote', 'crumbs', 'folders', 'newFolderBtn', 'newFolderLabel',
+      'readerPin', 'moveTitle', 'moveHelp'
     ];
     ids.forEach((id) => { els[id] = document.getElementById(id); });
   }
@@ -449,10 +565,11 @@
     let list = state.docs.slice();
 
     if (state.view === 'favorites') list = list.filter((d) => d.favorite);
+    else if (state.view === 'pinned') list = list.filter((d) => d.pinned);
     else if (state.view === 'recent') list = list.filter(isRecent);
     else if (state.view.indexOf('collection:') === 0) {
-      const id = state.view.slice(11);
-      list = list.filter((d) => d.collectionId === id);
+      // A folder shows its own documents; searching also looks inside its subfolders.
+      list = docsInFolder(state.view.slice(11), !!state.query.trim());
     }
 
     if (state.type !== 'all') list = list.filter((d) => kindOf(d) === state.type);
@@ -471,7 +588,8 @@
       case 'pages': list.sort((a, b) => (b.numPages || 0) - (a.numPages || 0)); break;
       default: list.sort((a, b) => b.addedAt - a.addedAt);
     }
-    return list;
+    // Pinned documents always rise to the top, whatever the sort order.
+    return list.filter((d) => d.pinned).concat(list.filter((d) => !d.pinned));
   }
 
   /* ------------------------------------------------------------
@@ -486,7 +604,8 @@
     const counts = {
       all: state.docs.length,
       recent: state.docs.filter(isRecent).length,
-      favorites: state.docs.filter((d) => d.favorite).length
+      favorites: state.docs.filter((d) => d.favorite).length,
+      pinned: state.docs.filter((d) => d.pinned).length
     };
 
     $$('.nav-item[data-view]').forEach((btn) => {
@@ -499,53 +618,112 @@
       if (count) count.textContent = counts[v] != null ? counts[v] : 0;
     });
 
-    els.collectionList.innerHTML = state.collections.map((c) => {
-      const n = state.docs.filter((d) => d.collectionId === c.id).length;
-      const active = state.view === 'collection:' + c.id;
-      return '<li class="collection-item">' +
-        '<button class="nav-item' + (active ? ' is-active' : '') + '" data-collection-id="' + esc(c.id) + '"' + (active ? ' aria-current="page"' : '') + '>' +
-          '<span class="dot" style="--dot:' + esc(c.color) + '"></span>' +
-          '<span class="nav-text">' + esc(c.name) + '</span>' +
-          '<span class="nav-count">' + n + '</span>' +
-        '</button>' +
-        '<button class="icon-btn icon-btn-sm" data-act="collection-menu" data-collection-id="' + esc(c.id) + '" aria-label="Options for ' + esc(c.name) + '">' + icon('dots') + '</button>' +
-      '</li>';
-    }).join('') || '<li class="collections-empty">Group documents by course, project, or anything else.</li>';
+    // Keep the path to the open folder expanded.
+    if (state.view.indexOf('collection:') === 0) {
+      pathTo(state.view.slice(11)).slice(0, -1).forEach((c) => state.expanded.add(c.id));
+    }
+
+    const rows = [];
+    const walk = (parentId, depth) => {
+      for (const c of childrenOf(parentId)) {
+        const kids = childrenOf(c.id);
+        const open = state.expanded.has(c.id);
+        const active = state.view === 'collection:' + c.id;
+        rows.push('<li class="collection-item" style="--depth:' + depth + '">' +
+          (kids.length
+            ? '<button class="tree-toggle' + (open ? ' is-open' : '') + '" type="button" data-act="toggle-folder" data-collection-id="' + esc(c.id) + '" aria-expanded="' + open + '" aria-label="' + (open ? 'Collapse ' : 'Expand ') + esc(c.name) + '">' + icon('chevron') + '</button>'
+            : '<span class="tree-spacer"></span>') +
+          '<button class="nav-item' + (active ? ' is-active' : '') + '" data-collection-id="' + esc(c.id) + '"' + (active ? ' aria-current="page"' : '') + '>' +
+            '<span class="dot" style="--dot:' + esc(c.color) + '"></span>' +
+            '<span class="nav-text">' + esc(c.name) + '</span>' +
+            (c.pinned ? '<svg class="icon pin-mark" aria-label="Pinned" role="img"><use href="#i-pin"/></svg>' : '') +
+            '<span class="nav-count">' + docCountDeep(c.id) + '</span>' +
+          '</button>' +
+          '<button class="icon-btn icon-btn-sm" data-act="collection-menu" data-collection-id="' + esc(c.id) + '" aria-label="Options for ' + esc(c.name) + '">' + icon('dots') + '</button>' +
+        '</li>');
+        if (kids.length && open) walk(c.id, depth + 1);
+      }
+    };
+    walk(null, 0);
+    els.collectionList.innerHTML = rows.join('') || '<li class="collections-empty">Group documents into folders, and folders inside folders.</li>';
+  }
+
+  function renderCrumbs(coll) {
+    if (!coll) { els.crumbs.hidden = true; els.crumbs.innerHTML = ''; return; }
+    const path = pathTo(coll.id);
+    els.crumbs.hidden = false;
+    els.crumbs.innerHTML = '<button class="crumb" type="button" data-view="all">All documents</button>' +
+      path.map((c, i) => '<span class="crumb-sep" aria-hidden="true">›</span>' + (i === path.length - 1
+        ? '<span class="crumb" aria-current="page">' + esc(c.name) + '</span>'
+        : '<button class="crumb" type="button" data-view="collection:' + esc(c.id) + '">' + esc(c.name) + '</button>')).join('');
+  }
+
+  function folderTileHTML(c) {
+    const docsN = docCountDeep(c.id);
+    const subs = childrenOf(c.id).length;
+    const bits = [docsN + (docsN === 1 ? ' document' : ' documents')];
+    if (subs) bits.push(subs + (subs === 1 ? ' subfolder' : ' subfolders'));
+    return '<div class="folder">' +
+      '<button class="folder-open" type="button" data-act="open-folder" data-collection-id="' + esc(c.id) + '" aria-label="Open folder ' + esc(c.name) + '">' +
+        '<span class="folder-icon" style="--dot:' + esc(c.color) + '">' + icon('folder') + '</span>' +
+        '<span class="folder-text"><span class="folder-name">' + esc(c.name) + '</span><span class="folder-sub">' + bits.join(' · ') + '</span></span>' +
+      '</button>' +
+      '<span class="folder-actions">' +
+        '<button class="mini-btn pin' + (c.pinned ? ' is-on' : '') + '" type="button" data-act="pin-folder" data-collection-id="' + esc(c.id) + '" aria-pressed="' + !!c.pinned + '" aria-label="' + (c.pinned ? 'Unpin ' : 'Pin ') + esc(c.name) + '" title="' + (c.pinned ? 'Unpin' : 'Pin to top') + '">' + icon('pin') + '</button>' +
+        '<button class="mini-btn" type="button" data-act="collection-menu" data-collection-id="' + esc(c.id) + '" aria-label="Options for ' + esc(c.name) + '">' + icon('dots') + '</button>' +
+      '</span>' +
+    '</div>';
+  }
+
+  function renderFolders(folders) {
+    if (!folders.length) { els.folders.hidden = true; els.folders.innerHTML = ''; return; }
+    els.folders.hidden = false;
+    els.folders.innerHTML = '<h2 class="grid-label">Folders</h2><div class="folder-grid">' + folders.map(folderTileHTML).join('') + '</div>';
   }
 
   function renderContent() {
     const list = visibleDocs();
     const view = state.view;
+    const inFolder = view.indexOf('collection:') === 0;
+    const coll = inFolder ? collectionById(view.slice(11)) : null;
+    const filtering = !!state.query.trim() || state.type !== 'all';
+    const folders = (!filtering && (view === 'all' || inFolder)) ? childrenOf(inFolder ? view.slice(11) : null) : [];
     const totalBytes = list.reduce((sum, d) => sum + (d.size || 0), 0);
 
     let title = 'All documents';
     let meta;
     if (view === 'recent') title = 'Recently added';
     else if (view === 'favorites') title = 'Favorites';
-    else if (view.indexOf('collection:') === 0) {
-      const coll = state.collections.find((c) => c.id === view.slice(11));
-      title = coll ? coll.name : 'Collection';
-    }
+    else if (view === 'pinned') title = 'Pinned';
+    else if (inFolder) title = coll ? coll.name : 'Folder';
 
+    const folderNote = folders.length ? ' · ' + folders.length + (folders.length === 1 ? ' folder' : ' folders') : '';
     if (!list.length) {
-      meta = state.query ? 'No matches' : (state.type === 'all' ? 'No documents' : 'No ' + kindNoun(state.type, true));
+      if (state.query) meta = 'No matches';
+      else if (state.type !== 'all') meta = 'No ' + kindNoun(state.type, true);
+      else meta = folders.length ? folders.length + (folders.length === 1 ? ' folder' : ' folders') : 'No documents';
     } else {
       const noun = state.type === 'all'
         ? (list.length === 1 ? 'document' : 'documents')
         : kindNoun(state.type, list.length !== 1);
       if (view === 'recent') meta = list.length + ' ' + noun + ' added in the last two weeks · ' + formatBytes(totalBytes);
       else if (view === 'favorites') meta = list.length + ' ' + noun + ' starred · ' + formatBytes(totalBytes);
-      else meta = list.length + ' ' + noun + ' · ' + formatBytes(totalBytes);
+      else if (view === 'pinned') meta = list.length + ' ' + noun + ' pinned · ' + formatBytes(totalBytes);
+      else meta = list.length + ' ' + noun + folderNote + ' · ' + formatBytes(totalBytes);
     }
 
     els.viewTitle.textContent = title;
     els.viewMeta.textContent = meta;
+    els.newFolderBtn.hidden = !(view === 'all' || inFolder);
+    els.newFolderLabel.textContent = inFolder ? 'New subfolder' : 'New folder';
+    renderCrumbs(coll);
+    renderFolders(folders);
 
     if (!list.length) {
       els.grid.innerHTML = '';
       els.grid.hidden = true;
       els.empty.hidden = false;
-      els.empty.className = 'empty' + (state.docs.length ? ' empty--compact' : '');
+      els.empty.className = 'empty' + (state.docs.length || folders.length ? ' empty--compact' : '');
       els.empty.innerHTML = emptyHTML();
       return;
     }
@@ -554,9 +732,13 @@
     els.empty.innerHTML = '';
     els.grid.hidden = false;
     els.grid.classList.toggle('is-list', settings.layout === 'list');
-    els.grid.innerHTML = settings.layout === 'list'
-      ? list.map(listRowHTML).join('')
-      : list.map(docCardHTML).join('');
+    const one = settings.layout === 'list' ? listRowHTML : docCardHTML;
+    const pinned = list.filter((d) => d.pinned);
+    const rest = list.filter((d) => !d.pinned);
+    const label = (text) => '<h2 class="grid-label">' + text + '</h2>';
+    els.grid.innerHTML = (view !== 'pinned' && pinned.length && rest.length)
+      ? label('Pinned') + pinned.map(one).join('') + label('Documents') + rest.map(one).join('')
+      : list.map(one).join('');
   }
 
   function emptyHTML() {
@@ -591,6 +773,12 @@
         '</div>';
     }
 
+    if (state.view === 'pinned') {
+      return '<h2>Nothing pinned yet.</h2>' +
+        '<p>Pin a document and it stays at the top of every list it appears in.</p>' +
+        '<div class="empty-actions"><button class="btn btn-ghost" data-act="show-all">Browse all documents</button></div>';
+    }
+
     if (state.view === 'favorites') {
       return '<h2>No favorites yet.</h2>' +
         '<p>Star a document and it will wait for you here, above the rest.</p>' +
@@ -604,8 +792,11 @@
     }
 
     if (state.view.indexOf('collection:') === 0) {
-      return '<h2>This collection is empty.</h2>' +
-        '<p>Add a file here, or move an existing document into it from its menu.</p>' +
+      const hasSubs = childrenOf(state.view.slice(11)).length > 0;
+      return '<h2>' + (hasSubs ? 'No documents directly in this folder.' : 'This folder is empty.') + '</h2>' +
+        '<p>' + (hasSubs
+          ? 'Open a subfolder above, or add files straight into this one.'
+          : 'Add a file here, or move an existing document into it from its menu.') + '</p>' +
         '<div class="empty-actions"><button class="btn btn-primary" data-act="choose">' + icon('plus') + 'Add files</button></div>';
     }
 
@@ -693,6 +884,7 @@
 
   function actionsHTML(doc) {
     return '<div class="doc-actions">' +
+      '<button class="mini-btn pin' + (doc.pinned ? ' is-on' : '') + '" data-act="pin" aria-pressed="' + !!doc.pinned + '" aria-label="' + (doc.pinned ? 'Unpin' : 'Pin to top') + '" title="' + (doc.pinned ? 'Unpin' : 'Pin to top') + '">' + icon('pin') + '</button>' +
       '<button class="mini-btn star' + (doc.favorite ? ' is-on' : '') + '" data-act="star" aria-pressed="' + !!doc.favorite + '" aria-label="' + (doc.favorite ? 'Remove from favorites' : 'Add to favorites') + '" title="Favorite">' + icon('star') + '</button>' +
       '<button class="mini-btn" data-act="menu" aria-label="More actions" title="More">' + icon('dots') + '</button>' +
     '</div>';
@@ -837,6 +1029,7 @@
     els.readerStar.classList.toggle('is-on', !!doc.favorite);
     els.readerStar.setAttribute('aria-pressed', String(!!doc.favorite));
     els.readerStar.setAttribute('aria-label', doc.favorite ? 'Remove from favorites' : 'Add to favorites');
+    setReaderPin(doc);
 
     if (kind === 'pdf') {
       els.readerFrame.src = state.readerUrl + '#view=FitH';
@@ -908,6 +1101,30 @@
     toast(doc.favorite ? 'Added to favorites' : 'Removed from favorites');
   }
 
+  function setReaderPin(doc) {
+    els.readerPin.classList.toggle('is-on', !!doc.pinned);
+    els.readerPin.setAttribute('aria-pressed', String(!!doc.pinned));
+    els.readerPin.setAttribute('aria-label', doc.pinned ? 'Unpin' : 'Pin to top');
+    els.readerPin.title = doc.pinned ? 'Unpin' : 'Pin to top';
+  }
+
+  async function togglePin(id) {
+    const doc = state.docs.find((d) => d.id === id);
+    if (!doc) return;
+    doc.pinned = !doc.pinned;
+    touchField(doc, 'pinned');
+    try {
+      await dbPut('docs', doc);
+      queueSync();
+    } catch (e) {
+      toast('Could not save that change.', 'warn');
+    }
+    closeMenu();
+    render();
+    if (state.readerDocId === id) setReaderPin(doc);
+    toast(doc.pinned ? 'Pinned to the top' : 'Unpinned');
+  }
+
   /* ------------------------------------------------------------
      Document actions
      ------------------------------------------------------------ */
@@ -951,7 +1168,7 @@
     queueSync();
     render();
     const coll = choice ? state.collections.find((c) => c.id === choice) : null;
-    toast(coll ? 'Moved to ' + coll.name : 'Removed from collection');
+    toast(coll ? 'Moved to ' + coll.name : 'Removed from folder');
   }
 
   async function deleteDoc(id) {
@@ -1013,9 +1230,10 @@
     els.menu.innerHTML =
       menuItem('open', 'Open', 'file') +
       menuItem('rename', 'Rename', 'pencil') +
-      menuItem('move', doc.collectionId ? 'Change collection' : 'Move to collection', 'folder') +
+      menuItem('move', doc.collectionId ? 'Change folder' : 'Move to folder', 'folder') +
       '<div class="menu-sep"></div>' +
       menuItem('download', 'Download', 'download') +
+      menuItem('pin', doc.pinned ? 'Unpin' : 'Pin to top', 'pin') +
       menuItem('favorite', doc.favorite ? 'Remove from favorites' : 'Add to favorites', 'star') +
       '<div class="menu-sep"></div>' +
       menuItem('delete', 'Delete', 'trash', true);
@@ -1028,8 +1246,12 @@
     state.menuCollectionId = id;
     state.menuDocId = null;
     els.menu.innerHTML =
-      menuItem('rename-collection', 'Rename collection', 'pencil') +
-      menuItem('delete-collection', 'Delete collection', 'trash', true);
+      menuItem('new-subfolder', 'New subfolder', 'folder-plus') +
+      menuItem('rename-collection', 'Rename folder', 'pencil') +
+      menuItem('move-collection', 'Move to…', 'folder') +
+      menuItem('pin-collection', coll.pinned ? 'Unpin folder' : 'Pin folder to top', 'pin') +
+      '<div class="menu-sep"></div>' +
+      menuItem('delete-collection', 'Delete folder', 'trash', true);
     showMenuAt(anchor);
   }
 
@@ -1119,12 +1341,23 @@
     });
   }
 
-  function chooseCollection(currentId) {
+  /**
+   * Pick a folder from the tree. Resolves to a folder id, null (top level / none),
+   * or undefined when cancelled.
+   */
+  function chooseCollection(currentId, opts) {
+    opts = opts || {};
     return new Promise((resolve) => {
-      const options = [{ id: null, name: 'No collection', color: '#8f9a93' }].concat(state.collections);
-      els.moveList.innerHTML = options.map((c) => {
+      els.moveTitle.textContent = opts.title || 'Move to folder';
+      els.moveHelp.textContent = opts.help || 'Choose where this document belongs.';
+      const rows = [{ c: { id: null, name: opts.noneLabel || 'No folder', color: '#8f9a93' }, depth: 0 }]
+        .concat(flattenTree(opts.skip));
+      els.moveList.innerHTML = rows.map((row) => {
+        const c = row.c;
         const isCurrent = (c.id || null) === (currentId || null);
-        return '<button type="button" class="move-item' + (isCurrent ? ' is-current' : '') + '" data-move="' + esc(c.id || '') + '">' +
+        const blocked = opts.maxDepth != null && c.id && row.depth + 1 > opts.maxDepth;
+        return '<button type="button" class="move-item' + (isCurrent ? ' is-current' : '') + '" data-move="' + esc(c.id || '') + '"' +
+          ' style="padding-left:' + (10 + row.depth * 16) + 'px"' + (blocked ? ' disabled title="Too deeply nested"' : '') + '>' +
           '<span class="dot" style="--dot:' + esc(c.color) + '"></span>' +
           '<span>' + esc(c.name) + '</span>' +
           (isCurrent ? '<span class="check">' + icon('check') + '</span>' : '') +
@@ -1141,7 +1374,7 @@
 
       els.moveList.onclick = (e) => {
         const btn = e.target.closest('[data-move]');
-        if (!btn) return;
+        if (!btn || btn.disabled) return;
         finish(btn.dataset.move || null);
       };
       els.moveCancel.onclick = () => finish(undefined);
@@ -1149,43 +1382,58 @@
 
       els.moveDialog.showModal();
       setTimeout(() => {
-        const current = els.moveList.querySelector('.is-current') || els.moveList.querySelector('button');
+        const current = els.moveList.querySelector('.is-current') || els.moveList.querySelector('button:not([disabled])');
         if (current) current.focus();
       }, 40);
     });
   }
 
   /* ------------------------------------------------------------
-     Collections
+     Folders
      ------------------------------------------------------------ */
-  async function newCollection() {
-    const name = await askName({
-      title: 'New collection',
-      help: 'Group documents by course, project, or client.',
-      value: '',
-      confirmText: 'Create',
-      colors: true
-    });
-    if (!name) return;
-    const coll = { id: uid(), name: name, color: state.color, createdAt: Date.now(), updatedAt: Date.now(), ft: {} };
+  async function createCollection(name, color, parentId) {
+    const coll = {
+      id: uid(), name: name, color: color, parentId: parentId || null, pinned: false,
+      createdAt: Date.now(), updatedAt: Date.now(), ft: {}
+    };
     state.collections.push(coll);
     try {
       await dbPut('collections', coll);
     } catch (e) {
       state.collections.pop();
-      toast('Could not create that collection.', 'warn');
+      return null;
+    }
+    if (parentId) { state.expanded.add(parentId); saveExpanded(); }
+    queueSync();
+    return coll;
+  }
+
+  async function newCollection(parentId) {
+    parentId = typeof parentId === 'string' ? parentId : null; // click handlers pass an Event
+    const parent = collectionById(parentId);
+    if (parent && depthOf(parent.id) >= MAX_DEPTH) {
+      toast('Folders can be nested up to ' + MAX_DEPTH + ' levels deep.', 'warn');
       return;
     }
-    queueSync();
+    const name = await askName({
+      title: parent ? 'New subfolder' : 'New folder',
+      help: parent ? 'It will live inside “' + parent.name + '”.' : 'Group documents by course, project, or client.',
+      value: '',
+      confirmText: 'Create',
+      colors: !parent
+    });
+    if (!name) return;
+    const coll = await createCollection(name, parent ? parent.color : state.color, parentId);
+    if (!coll) { toast('Could not create that folder.', 'warn'); return; }
     render();
-    toast('Collection created');
+    toast(parent ? 'Subfolder created' : 'Folder created');
   }
 
   async function renameCollection(id) {
-    const coll = state.collections.find((c) => c.id === id);
+    const coll = collectionById(id);
     if (!coll) return;
     const name = await askName({
-      title: 'Rename collection',
+      title: 'Rename folder',
       value: coll.name,
       confirmText: 'Save'
     });
@@ -1195,43 +1443,115 @@
     try {
       await dbPut('collections', coll);
     } catch (e) {
-      toast('Could not rename that collection.', 'warn');
+      toast('Could not rename that folder.', 'warn');
       return;
     }
     queueSync();
     render();
-    toast('Collection renamed');
+    toast('Folder renamed');
+  }
+
+  /** Move a folder (and everything in it) under another folder, or to the top level. */
+  async function moveCollectionTo(id, parentId) {
+    const coll = collectionById(id);
+    if (!coll) return false;
+    parentId = parentId || null;
+    if ((coll.parentId || null) === parentId) return true;
+    if (parentId && (parentId === id || descendantIds(id).indexOf(parentId) !== -1)) return false;
+    if (parentId && depthOf(parentId) + heightOf(id) > MAX_DEPTH) return false;
+    const before = coll.parentId;
+    coll.parentId = parentId;
+    touchField(coll, 'parentId');
+    try {
+      await dbPut('collections', coll);
+    } catch (e) {
+      coll.parentId = before;
+      return false;
+    }
+    if (parentId) { state.expanded.add(parentId); saveExpanded(); }
+    queueSync();
+    return true;
+  }
+
+  async function moveCollection(id) {
+    const coll = collectionById(id);
+    if (!coll) return;
+    const skip = new Set([id].concat(descendantIds(id)));
+    const choice = await chooseCollection(coll.parentId || null, {
+      title: 'Move “' + coll.name + '”',
+      help: 'Choose the folder it should live in.',
+      noneLabel: 'Top level',
+      skip: skip,
+      maxDepth: MAX_DEPTH - heightOf(id)
+    });
+    if (choice === undefined) return;
+    if (!(await moveCollectionTo(id, choice))) {
+      toast('That folder can’t be moved there.', 'warn');
+      return;
+    }
+    render();
+    const target = collectionById(choice);
+    toast(target ? 'Moved into ' + target.name : 'Moved to the top level');
+  }
+
+  async function togglePinCollection(id) {
+    const coll = collectionById(id);
+    if (!coll) return;
+    coll.pinned = !coll.pinned;
+    touchField(coll, 'pinned');
+    try {
+      await dbPut('collections', coll);
+      queueSync();
+    } catch (e) {
+      toast('Could not save that change.', 'warn');
+    }
+    closeMenu();
+    render();
+    toast(coll.pinned ? 'Folder pinned to the top' : 'Folder unpinned');
   }
 
   async function deleteCollection(id) {
-    const coll = state.collections.find((c) => c.id === id);
+    const coll = collectionById(id);
     if (!coll) return;
-    const count = state.docs.filter((d) => d.collectionId === id).length;
+    const parent = parentOfCollection(coll);
+    const target = parent ? parent.id : null;
+    const subs = state.collections.filter((c) => c.parentId === id);
+    const docs = state.docs.filter((d) => d.collectionId === id);
+    const where = parent ? '“' + parent.name + '”' : 'the top level';
+    const bits = [];
+    if (docs.length) bits.push(docs.length + ' document' + (docs.length === 1 ? '' : 's'));
+    if (subs.length) bits.push(subs.length + ' subfolder' + (subs.length === 1 ? '' : 's'));
     const ok = await askConfirm({
-      title: 'Delete this collection?',
-      body: count
-        ? 'The ' + count + ' document' + (count === 1 ? '' : 's') + ' inside will stay in your library. Only the collection is removed.'
-        : 'The collection will be removed. Your documents are untouched.',
-      confirmText: 'Delete collection'
+      title: 'Delete this folder?',
+      body: bits.length
+        ? 'The ' + bits.join(' and ') + ' inside will move to ' + where + '. Nothing else is deleted.'
+        : 'The folder will be removed. Your documents are untouched.',
+      confirmText: 'Delete folder'
     });
     if (!ok) return;
     try {
       await dbDelete('collections', id);
     } catch (e) {
-      toast('Could not delete that collection.', 'warn');
+      toast('Could not delete that folder.', 'warn');
       return;
     }
     state.collections = state.collections.filter((c) => c.id !== id);
+    state.expanded.delete(id);
     recordTombstone('c', coll);
-    for (const doc of state.docs.filter((d) => d.collectionId === id)) {
-      doc.collectionId = null;
+    for (const child of subs) {
+      child.parentId = target;
+      touchField(child, 'parentId');
+      try { await dbPut('collections', child); } catch (e) { /* best effort */ }
+    }
+    for (const doc of docs) {
+      doc.collectionId = target;
       touchField(doc, 'collectionId');
       try { await dbPut('docs', doc); } catch (e) { /* best effort */ }
     }
     queueSync();
-    if (state.view === 'collection:' + id) state.view = 'all';
+    if (state.view === 'collection:' + id) state.view = target ? 'collection:' + target : 'all';
     render();
-    toast('Collection deleted');
+    toast('Folder deleted');
   }
 
   /* ------------------------------------------------------------
@@ -1647,9 +1967,9 @@
 
   // Fields a person edits by hand are timestamped one by one, so a rename on
   // one device and a favorite on another both survive a sync.
-  const DOC_EDITABLE = ['title', 'favorite', 'collectionId'];
+  const DOC_EDITABLE = ['title', 'favorite', 'pinned', 'collectionId'];
   const DOC_SYSTEM = ['name', 'size', 'type', 'ext', 'kind', 'addedAt', 'numPages', 'snippet', 'colorSeed', 'driveId'];
-  const COLLECTION_EDITABLE = ['name'];
+  const COLLECTION_EDITABLE = ['name', 'parentId', 'pinned'];
   const fieldStamp = (o, f) => (o && o.ft && o.ft[f]) || (o && (o.addedAt || o.createdAt)) || 0;
   function touchField(o, field) {
     if (!o) return;
@@ -1922,6 +2242,7 @@
     const [docs, collections] = await Promise.all([dbGetAll('docs'), dbGetAll('collections')]);
     state.docs = docs || [];
     state.collections = collections || [];
+    await repairTree();
     if (state.view.indexOf('collection:') === 0 && !state.collections.some((c) => c.id === state.view.slice(11))) {
       state.view = 'all';
     }
@@ -2213,7 +2534,7 @@
       if (t && t.ts >= stamp(rc)) continue;
       const local = state.collections.find((c) => c.id === rc.id);
       if (!local) {
-        const created = { id: rc.id, name: rc.name, color: rc.color, createdAt: rc.createdAt, updatedAt: rc.updatedAt, ft: rc.ft || {} };
+        const created = { id: rc.id, name: rc.name, color: rc.color, parentId: rc.parentId || null, pinned: !!rc.pinned, createdAt: rc.createdAt, updatedAt: rc.updatedAt, ft: rc.ft || {} };
         try { await dbPut('collections', created); } catch (e) { continue; }
         state.collections.push(created);
       } else {
@@ -2252,6 +2573,7 @@
       try { await dbPut('docs', local); } catch (e) { /* ignore */ }
     }
 
+    await repairTree();
     if (state.view.indexOf('collection:') === 0 && !state.collections.some((c) => c.id === state.view.slice(11))) {
       state.view = 'all';
     }
@@ -2359,6 +2681,7 @@
       addedAt: d.addedAt,
       collectionId: d.collectionId || null,
       favorite: !!d.favorite,
+      pinned: !!d.pinned,
       numPages: d.numPages || null,
       snippet: d.snippet || null,
       colorSeed: d.colorSeed != null ? d.colorSeed : null,
@@ -2368,7 +2691,7 @@
       ft: sortedKeys(d.ft)
     }));
     const collections = state.collections.slice().sort(byId).map((c) => ({
-      id: c.id, name: c.name, color: c.color, createdAt: c.createdAt || 0, updatedAt: stamp(c), ft: sortedKeys(c.ft)
+      id: c.id, name: c.name, color: c.color, parentId: c.parentId || null, pinned: !!c.pinned, createdAt: c.createdAt || 0, updatedAt: stamp(c), ft: sortedKeys(c.ft)
     }));
     const tombstones = {};
     Object.keys(sync.meta.tombstones).sort().forEach((id) => {
@@ -2510,6 +2833,7 @@
     const id = holder.dataset.docId;
 
     if (e.target.closest('[data-act="star"]')) { toggleFavorite(id); return; }
+    if (e.target.closest('[data-act="pin"]')) { togglePin(id); return; }
     const menuBtn = e.target.closest('[data-act="menu"]');
     if (menuBtn) { openDocMenu(id, menuBtn); return; }
     if (e.target.closest('[data-act="open"]') || e.target.closest('.doc-text')) openDoc(id);
@@ -2529,9 +2853,13 @@
       else if (act === 'move') moveDoc(docId);
       else if (act === 'download') downloadDoc(docId);
       else if (act === 'favorite') toggleFavorite(docId);
+      else if (act === 'pin') togglePin(docId);
       else if (act === 'delete') deleteDoc(docId);
     } else if (collId) {
       if (act === 'rename-collection') renameCollection(collId);
+      else if (act === 'new-subfolder') newCollection(collId);
+      else if (act === 'move-collection') moveCollection(collId);
+      else if (act === 'pin-collection') togglePinCollection(collId);
       else if (act === 'delete-collection') deleteCollection(collId);
     }
   }
@@ -2604,7 +2932,32 @@
     els.syncChip.addEventListener('click', onChipClick);
     els.syncAction.addEventListener('click', syncNow);
 
+    els.newFolderBtn.addEventListener('click', () => {
+      newCollection(state.view.indexOf('collection:') === 0 ? state.view.slice(11) : null);
+    });
+    els.crumbs.addEventListener('click', (e) => {
+      const btn = e.target.closest('[data-view]');
+      if (btn) setView(btn.dataset.view);
+    });
+    els.folders.addEventListener('click', (e) => {
+      const more = e.target.closest('[data-act="collection-menu"]');
+      if (more) { openCollectionMenu(more.dataset.collectionId, more); return; }
+      const pin = e.target.closest('[data-act="pin-folder"]');
+      if (pin) { togglePinCollection(pin.dataset.collectionId); return; }
+      const open = e.target.closest('[data-act="open-folder"]');
+      if (open) setView('collection:' + open.dataset.collectionId);
+    });
+    els.readerPin.addEventListener('click', () => { if (state.readerDocId) togglePin(state.readerDocId); });
+
     els.collectionList.addEventListener('click', (e) => {
+      const toggle = e.target.closest('[data-act="toggle-folder"]');
+      if (toggle) {
+        const cid = toggle.dataset.collectionId;
+        if (state.expanded.has(cid)) state.expanded.delete(cid); else state.expanded.add(cid);
+        saveExpanded();
+        renderSidebar();
+        return;
+      }
       const more = e.target.closest('[data-act="collection-menu"]');
       if (more) {
         e.stopPropagation();
