@@ -5,7 +5,7 @@
   "description": "A document library that syncs through your own Google Drive.",
   "scripts": {
     "start": "node server.js",
-    "test": "node tests/sync.test.js && node tests/reload.test.js && node tests/drive.test.js"
+    "test": "node tests/sync.test.js && node tests/reload.test.js && node tests/drive.test.js && node tests/folders.test.js"
   },
   "engines": {
     "node": ">=16"
